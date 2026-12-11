@@ -1877,48 +1877,50 @@ static bool dxgi_vk_swap_chain_find_compatible_unlocked_present_mode(
 
 static void dxgi_vk_swap_chain_set_low_latency_state(struct dxgi_vk_swap_chain *chain, struct low_latency_state *low_latency_state)
 {
-    // /* It is possible that the Vulkan swapchain does not exist when the application sets
-    //  * the low latency state. If that is the case, just update the present latency state
-    //  * and it will be set during dxgi_vk_swap_chain_recreate_swapchain_in_present_task. */
-    // if (chain->present.vk_swapchain)
-    // {
-    //     const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
-    //     VkLatencySleepModeInfoNV latency_sleep_mode_info;
-    //
-    //     memset(&latency_sleep_mode_info, 0, sizeof(latency_sleep_mode_info));
-    //     latency_sleep_mode_info.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV;
-    //     latency_sleep_mode_info.pNext = NULL;
-    //
-    //     latency_sleep_mode_info.lowLatencyMode = low_latency_state->mode;
-    //     latency_sleep_mode_info.lowLatencyBoost = low_latency_state->boost;
-    //     latency_sleep_mode_info.minimumIntervalUs = low_latency_state->minimum_interval_us;
-    //
-    //     VK_CALL(vkSetLatencySleepModeNV(chain->queue->device->vk_device, chain->present.vk_swapchain, &latency_sleep_mode_info));
-    // }
-    //
-    // chain->present.low_latency_state = *low_latency_state;
+    /* The frame pacer does its own sleeping and fps limiting and never calls
+     * vkLatencySleepNV, so VK_NV_low_latency2 is only used to pass the Reflex
+     * GPU clock boost through to the driver. Low-latency pacing leaves the GPU
+     * idle between frames, which otherwise lets the driver drop clocks and
+     * lengthens GPU frame times. Boost only takes effect while the low latency
+     * mode is enabled, so the mode follows the boost flag; the minimum interval
+     * stays 0 so the driver never limits fps on top of the pacer.
+     *
+     * It is possible that the Vulkan swapchain does not exist when the application sets
+     * the low latency state. If that is the case, just update the present latency state
+     * and it will be set during dxgi_vk_swap_chain_recreate_swapchain_in_present_task. */
+    if (chain->present.vk_swapchain)
+    {
+        const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
+        VkLatencySleepModeInfoNV latency_sleep_mode_info;
+
+        memset(&latency_sleep_mode_info, 0, sizeof(latency_sleep_mode_info));
+        latency_sleep_mode_info.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV;
+        latency_sleep_mode_info.pNext = NULL;
+
+        latency_sleep_mode_info.lowLatencyMode = low_latency_state->boost;
+        latency_sleep_mode_info.lowLatencyBoost = low_latency_state->boost;
+        latency_sleep_mode_info.minimumIntervalUs = 0;
+
+        VK_CALL(vkSetLatencySleepModeNV(chain->queue->device->vk_device, chain->present.vk_swapchain, &latency_sleep_mode_info));
+    }
+
+    chain->present.low_latency_state = *low_latency_state;
 }
 
 static void dxgi_vk_swap_chain_low_latency_state_update(struct dxgi_vk_swap_chain *chain)
 {
-    // if (chain->request.low_latency_update_requested)
-    // {
-    //     if (chain->present.low_latency_state.mode != chain->request.requested_low_latency_state.mode ||
-    //             chain->present.low_latency_state.boost != chain->request.requested_low_latency_state.boost ||
-    //             chain->present.low_latency_state.minimum_interval_us != chain->request.requested_low_latency_state.minimum_interval_us)
-    //     {
-    //         dxgi_vk_swap_chain_set_low_latency_state(chain, &chain->request.requested_low_latency_state);
-    //     }
-    // }
-    //
-    // if (chain->debug_latency)
-    // {
-    //     INFO("chain: %p, low latency mode: %s%s (%u us).\n",
-    //             (void *)chain,
-    //             chain->present.low_latency_state.mode ? "ON" : "OFF",
-    //             chain->present.low_latency_state.boost ? " (+ boost)" : "",
-    //             chain->present.low_latency_state.minimum_interval_us);
-    // }
+    if (chain->request.low_latency_update_requested)
+    {
+        if (chain->present.low_latency_state.mode != chain->request.requested_low_latency_state.mode ||
+                chain->present.low_latency_state.boost != chain->request.requested_low_latency_state.boost ||
+                chain->present.low_latency_state.minimum_interval_us != chain->request.requested_low_latency_state.minimum_interval_us)
+        {
+            dxgi_vk_swap_chain_set_low_latency_state(chain, &chain->request.requested_low_latency_state);
+
+            INFO("chain: %p, pacer reflex boost: %s.\n",
+                    (void *)chain, chain->present.low_latency_state.boost ? "ON" : "OFF");
+        }
+    }
 }
 
 static void dxgi_vk_swap_chain_poll_time_properties(struct dxgi_vk_swap_chain *chain)
@@ -4014,21 +4016,75 @@ void dxgi_vk_swap_chain_latency_sleep(struct dxgi_vk_swap_chain *chain)
     // }
 }
 
+enum vkd3d_pacer_boost_policy
+{
+    VKD3D_PACER_BOOST_FOLLOW_APP = 0,
+    VKD3D_PACER_BOOST_OFF,
+    VKD3D_PACER_BOOST_FORCE,
+};
+
+static enum vkd3d_pacer_boost_policy vkd3d_pacer_get_boost_policy(void)
+{
+    /* VKD3D_PACER_BOOST: unset/"1" = follow the app's Reflex boost request,
+     * "0" = never boost, "2" or "force" = always boost (also for games
+     * without Reflex, i.e. waitable swapchain pacing). NVIDIA only. */
+    static enum vkd3d_pacer_boost_policy policy;
+    static bool initialized;
+    char env[16];
+
+    if (!initialized)
+    {
+        policy = VKD3D_PACER_BOOST_FOLLOW_APP;
+        if (vkd3d_get_env_var("VKD3D_PACER_BOOST", env, sizeof(env)))
+        {
+            if (!strcmp(env, "0"))
+                policy = VKD3D_PACER_BOOST_OFF;
+            else if (!strcmp(env, "2") || !strcmp(env, "force"))
+                policy = VKD3D_PACER_BOOST_FORCE;
+        }
+        INFO("pacer reflex boost policy: %s.\n",
+                policy == VKD3D_PACER_BOOST_OFF ? "off" :
+                policy == VKD3D_PACER_BOOST_FORCE ? "force" : "follow app");
+        initialized = true;
+    }
+
+    return policy;
+}
+
 void dxgi_vk_swap_chain_set_latency_sleep_mode(struct dxgi_vk_swap_chain *chain, bool low_latency_mode,
 	bool low_latency_boost, uint32_t minimum_interval_us)
 {
-    // pthread_mutex_lock(&chain->present.low_latency_state_update_lock);
-    //
-    // chain->requested_low_latency_state.mode = low_latency_mode;
-    // chain->requested_low_latency_state.boost = low_latency_boost;
-    // chain->requested_low_latency_state.minimum_interval_us = minimum_interval_us;
-    //
-    // /* The actual call to vkSetLatencySleepModeNV will happen
-    //  * when the application calls Present and the requested low
-    //  * latency state is passed to the present task. */
-    // chain->low_latency_update_requested = true;
-    //
-    // pthread_mutex_unlock(&chain->present.low_latency_state_update_lock);
+    bool boost;
+
+    switch (vkd3d_pacer_get_boost_policy())
+    {
+        case VKD3D_PACER_BOOST_OFF:
+            boost = false;
+            break;
+        case VKD3D_PACER_BOOST_FORCE:
+            boost = true;
+            break;
+        default:
+            boost = low_latency_mode && low_latency_boost;
+            break;
+    }
+
+    pthread_mutex_lock(&chain->present.low_latency_state_update_lock);
+
+    /* Only the boost is forwarded (see dxgi_vk_swap_chain_set_low_latency_state).
+     * Keep .mode false: it also selects the upstream LL2 non-blocking wait path,
+     * which the frame pacer replaces. Sleep mode and interval are handled by
+     * NvAPI_setSleepMode / the pacer. */
+    chain->requested_low_latency_state.mode = false;
+    chain->requested_low_latency_state.boost = boost;
+    chain->requested_low_latency_state.minimum_interval_us = 0;
+
+    /* The actual call to vkSetLatencySleepModeNV will happen
+     * when the application calls Present and the requested low
+     * latency state is passed to the present task. */
+    chain->low_latency_update_requested = true;
+
+    pthread_mutex_unlock(&chain->present.low_latency_state_update_lock);
 }
 
 void dxgi_vk_swap_chain_set_latency_marker(struct dxgi_vk_swap_chain *chain,

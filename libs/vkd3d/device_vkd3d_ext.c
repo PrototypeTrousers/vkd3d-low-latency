@@ -1386,6 +1386,28 @@ static HRESULT STDMETHODCALLTYPE d3d12_low_latency_device_SetLatencySleepMode(d3
 
     NvAPI_setSleepMode(device->pacer_device, low_latency_mode, minimum_interval_us);
 
+    /* Forward the Reflex boost request to the driver via VK_NV_low_latency2.
+     * The pacer still owns sleeping and fps limiting; see
+     * dxgi_vk_swap_chain_set_latency_sleep_mode(). */
+    if (device->vk_info.NV_low_latency2)
+    {
+        struct dxgi_vk_swap_chain *boost_swapchain;
+
+        spinlock_acquire(&device->low_latency_swapchain_spinlock);
+        device->swapchain_info.mode = low_latency_mode;
+        device->swapchain_info.boost = low_latency_boost;
+        device->swapchain_info.minimum_us = minimum_interval_us;
+        if ((boost_swapchain = device->swapchain_info.low_latency_swapchain))
+            dxgi_vk_swap_chain_incref(boost_swapchain);
+        spinlock_release(&device->low_latency_swapchain_spinlock);
+
+        if (boost_swapchain)
+        {
+            dxgi_vk_swap_chain_set_latency_sleep_mode(boost_swapchain, low_latency_mode, low_latency_boost, minimum_interval_us);
+            dxgi_vk_swap_chain_decref(boost_swapchain);
+        }
+    }
+
     // if (!device->vk_info.NV_low_latency2)
     //     return E_NOTIMPL;
     //

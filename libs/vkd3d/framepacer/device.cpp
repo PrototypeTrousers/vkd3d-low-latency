@@ -35,9 +35,21 @@ namespace pacer {
 
         INFO( "command_queue register with type %u \n", type );
 
+        // COPY queues are excluded by default: they mostly carry streaming uploads
+        // that aren't on the frame's critical path, but they inflated the submit
+        // count, the per-submit timestamp overhead and the per-frame analysis.
+        // Set VKD3D_PACER_TRACK_COPY=1 to track them again.
+        static const bool trackCopyQueues = [] {
+            char env[8];
+            bool track = vkd3d_get_env_var("VKD3D_PACER_TRACK_COPY", env, sizeof(env))
+                && strtoul(env, NULL, 0) != 0;
+            INFO( "pacer: COPY queues are %s \n", track ? "tracked" : "not tracked" );
+            return track;
+        }();
+
         pacer_queues queues;
         if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE
-            && type != D3D12_COMMAND_LIST_TYPE_COPY) {
+            && !(type == D3D12_COMMAND_LIST_TYPE_COPY && trackCopyQueues)) {
             queues.command_queue = nullptr;
             queues.vulkan_queue = nullptr;
             return queues;
@@ -89,8 +101,8 @@ namespace pacer {
 
         INFO( "command_queue %u (%" PRIu64 ") registered to pacer [%" PRIu64
             ", %" PRIu64 "] with type %u, vk_family_index %u and vk_queue_flags %u \n",
-            id, (uintptr_t) queues.command_queue,
-            (uintptr_t) vkd3d_command_queue, (uintptr_t) vkd3d_queue, type,
+            id, (uint64_t)(uintptr_t) queues.command_queue,
+            (uint64_t)(uintptr_t) vkd3d_command_queue, (uint64_t)(uintptr_t) vkd3d_queue, type,
             vulkan_queue_info.family_index, vulkan_queue_info.queue_flags );
 
         return queues;
@@ -101,7 +113,7 @@ namespace pacer {
         {   std::lock_guard<dxvk::mutex> lock(m_swapchainMutex);
             m_swapchains.push_back({vkd3d_swapchain, vkd3d_command_queue, desc, latency_event});
             selectBestSwapchain_locked(); }
-        INFO( "swapchain (%" PRIu64 ") registered to pacer \n", (uintptr_t) vkd3d_swapchain );
+        INFO( "swapchain (%" PRIu64 ") registered to pacer \n", (uint64_t)(uintptr_t) vkd3d_swapchain );
     }
 
     void Device::unregisterSwapchain( void* vkd3d_swapchain ) {
@@ -113,7 +125,7 @@ namespace pacer {
              if (!m_swapchains.empty()) selectBestSwapchain_locked();
              else { m_primaryCommandQueue = nullptr; m_activeSwapchain = nullptr; }
          }
-         INFO( "swapchain (%" PRIu64 ") unregistered to pacer \n", (uintptr_t) vkd3d_swapchain );
+         INFO( "swapchain (%" PRIu64 ") unregistered to pacer \n", (uint64_t)(uintptr_t) vkd3d_swapchain );
     }
 
     vkd3d_native_sync_handle* Device::getLatencyEvent( void* vkd3d_swapchain ) {

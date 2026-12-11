@@ -24479,9 +24479,10 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
     sub.execute.breadcrumb_indices_count = breadcrumb_indices ? command_list_count : 0;
 #endif
     sub.execute.timeline_cookie = timeline_cookie;
-    if (command_queue->desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT
-        || command_queue->desc.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE
-        || command_queue->desc.Type == D3D12_COMMAND_LIST_TYPE_COPY)
+    /* Queues the pacer doesn't track (e.g. COPY by default) have NULL pacer handles. */
+    sub.execute.pacer_command_submit_id = 0;
+    sub.execute.pacer_vulkan_submit_id = 0;
+    if (command_queue->pacer_queues.command_queue)
         sub.execute.pacer_command_submit_id = pacer_command_queue_notify_submit(command_queue->pacer_queues.command_queue);
 //     INFO( "submit to command queue %" PRIu64 " with type %" PRIu16 " \n", (uintptr_t) command_queue, command_queue->desc.Type );
 
@@ -26043,9 +26044,16 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
             binary_semaphore_info->stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         }
 
-        cmd_injection = inject_pacer_timestamps(is_first, is_last, submit, cmd_count,
-            extended_cmds_stack, (cmd_count > 0) ? exec->cmd[cmd_index-1].deviceMask : 0,
-            command_queue->pacer_queues, exec );
+        if (command_queue->pacer_queues.vulkan_queue && command_queue->pacer_queues.command_queue)
+        {
+            cmd_injection = inject_pacer_timestamps(is_first, is_last, submit, cmd_count,
+                extended_cmds_stack, (cmd_count > 0) ? exec->cmd[cmd_index-1].deviceMask : 0,
+                command_queue->pacer_queues, exec );
+        }
+        else
+        {
+            memset(&cmd_injection, 0, sizeof(cmd_injection));
+        }
 
         /* If we don't use serializing semaphore, we have to ensure that the last command buffer
          * in a submit is not a fallback submit. */
@@ -26149,8 +26157,11 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
         {
             ERR("Failed to enqueue timeline semaphore.\n");
             // might trigger an out-of-order return log error, should be harmless
-            pacer_vulkan_queue_free_query_pool_top_of_pipe( command_queue->pacer_queues.vulkan_queue, query_pool_top_of_pipe );
-            pacer_vulkan_queue_free_query_pool( command_queue->pacer_queues.vulkan_queue, query_pool );
+            if (command_queue->pacer_queues.vulkan_queue)
+            {
+                pacer_vulkan_queue_free_query_pool_top_of_pipe( command_queue->pacer_queues.vulkan_queue, query_pool_top_of_pipe );
+                pacer_vulkan_queue_free_query_pool( command_queue->pacer_queues.vulkan_queue, query_pool );
+            }
             query_pool_top_of_pipe = NULL;
         }
     }

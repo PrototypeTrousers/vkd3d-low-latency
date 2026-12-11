@@ -87,7 +87,7 @@ namespace pacer::sync {
       auto t2 = high_resolution_clock::now();
       if (std::chrono::duration_cast<std::chrono::milliseconds>(
         t2 - allocTime).count() > 1000 && !m_reportedStall.exchange(true)) {
-          ERR("RingbufferAllocator could not allocate for over 1s (%" PRIu64 "), possibly a missing free() \n", (uintptr_t) this);
+          ERR("RingbufferAllocator could not allocate for over 1s (%" PRIu64 "), possibly a missing free() \n", (uint64_t)(uintptr_t) this);
       }
       dxvk::this_thread::yield();
     }
