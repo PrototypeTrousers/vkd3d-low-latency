@@ -25745,7 +25745,12 @@ static struct pacer_cmd_injection inject_pacer_timestamps( bool is_first, bool i
 
     if (!is_first)
     {
-        INFO( "staggered submit detected - implemented low-latency pacing support but cannot test (didn't find any game yet) \n" );
+        static bool logged_staggered_submit;
+        if (!logged_staggered_submit)
+        {
+            logged_staggered_submit = true;
+            INFO( "staggered submit detected - implemented low-latency pacing support but cannot test (didn't find any game yet) \n" );
+        }
     }
 
     if (!is_first && !is_last)

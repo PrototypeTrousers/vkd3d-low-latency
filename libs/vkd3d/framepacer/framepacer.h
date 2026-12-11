@@ -56,6 +56,10 @@ namespace pacer {
                 WARN( "timeout on waiting for gpu finish id %" PRIu64 " reached, resulting in stutter \n", waitId );
                 return;
             }
+            // run the per-frame analysis for frames the GPU finished since the last
+            // call; this used to run inside finishRender() on the fence worker
+            // (delaying D3D12 fence signals) or on the app's present thread
+            analyzeFinishedFrames();
             // potentially wait some more if the cpu gets too much ahead
             m_mode->startFrame(frameId, lastFrameStart);
         }
@@ -96,43 +100,29 @@ namespace pacer {
         }
 
         void finishRender( uint64_t gpuDeviceTimestamp ) {
+            // Keep this cheap: it runs on the fence worker thread (or the app's
+            // present thread). Only record what is time-sensitive here - the
+            // calibration and the GPU finish time - and signal gpuFinished.
+            // The heavier per-frame analysis runs later in analyzeFinishedFrames().
+
             // this is incredibly rare that finish render is triggered
             // for two consecutive frames from two threads simultaneously
             // but we've had that happen when logging was enabled
             std::lock_guard<dxvk::mutex> lock(m_finishMutex);
-            m_device->m_calibratedDeviceTimestamps.calibrate();
+            CalibratedDeviceTimestamps::Calibration calibration =
+                m_device->m_calibratedDeviceTimestamps.calibrate();
 
             uint64_t gpuId = 1 + m_frameSync.gpuFinished;
             LatencyMarkers* m = m_latencyMarkers.getMarkers( gpuId );
 
-            time_point t = m_device->m_calibratedDeviceTimestamps.getHostTimestamp(gpuDeviceTimestamp);
+            time_point t = m_device->m_calibratedDeviceTimestamps.getHostTimestamp(gpuDeviceTimestamp, calibration);
             m->gpuFinished = t;
+            m_calibrations[gpuId % m_calibrations.size()] = calibration;
 
+            // release: publishes the marker and calibration written above
             m_frameSync.gpuFinished++;
 
             _INFO( "set gpuFinished to %" PRIu64 " \n", m_frameSync.gpuFinished.load() );
-
-            if (m_device->m_activeType == Device::NVIDIA_Reflex) {
-                uint64_t frameId = m_frameMapping.getFrameId( gpuId );
-                if (frameId == 0) {
-                    _WARN( "frame with gpuId %" PRIu64 " not tracked correctly, ignoring. Missing marker? \n", gpuId );
-                    return;
-                }
-            }
-
-            if (m->start == time_point{}) {
-                _INFO( "m->start not set, skipping frame analysis \n" );
-                return;
-            }
-
-            int32_t latency = std::chrono::duration_cast<microseconds> ( t - m->start ).count();
-            _INFO( "latency = %" PRIi32 "\n", latency );
-//            auto now = high_resolution_clock::now();
-//            int32_t t_vs_now = std::chrono::duration_cast<microseconds> ( t - now ).count();
-//            INFO( "t_vs_now = %" PRIi32 "\n", t_vs_now );
-//            INFO( "t = %" PRIu64 " \n", gpuDeviceTimestamp );
-//            m_latencyAverage.push( m->gpuFinished );
-            m_mode->finishRender( gpuId );
         }
 
         // todo: implement
@@ -178,6 +168,42 @@ namespace pacer {
 
     private:
 
+        void analyzeFinishedFrames() {
+            std::lock_guard<dxvk::mutex> lock(m_analysisMutex);
+
+            uint64_t gpuFinished = m_frameSync.gpuFinished.load();
+
+            // Only look at the most recent frames: markers and calibrations are kept in
+            // small rings, and older results would not be used for prediction anyway.
+            uint64_t firstId = m_lastAnalyzedId + 1;
+            if (gpuFinished >= MAX_ANALYSIS_BACKLOG && firstId + MAX_ANALYSIS_BACKLOG <= gpuFinished)
+                firstId = gpuFinished - MAX_ANALYSIS_BACKLOG + 1;
+
+            for (uint64_t gpuId = firstId; gpuId <= gpuFinished; ++gpuId)
+                analyzeFrame(gpuId);
+
+            if (gpuFinished > m_lastAnalyzedId)
+                m_lastAnalyzedId = gpuFinished;
+        }
+
+        void analyzeFrame( uint64_t gpuId ) {
+            if (m_device->m_activeType == Device::NVIDIA_Reflex) {
+                uint64_t frameId = m_frameMapping.getFrameId( gpuId );
+                if (frameId == 0) {
+                    _WARN( "frame with gpuId %" PRIu64 " not tracked correctly, ignoring. Missing marker? \n", gpuId );
+                    return;
+                }
+            }
+
+            const LatencyMarkers* m = m_latencyMarkers.getConstMarkers( gpuId );
+            if (m->start == time_point{}) {
+                _INFO( "m->start not set, skipping frame analysis \n" );
+                return;
+            }
+
+            _INFO( "latency = %" PRIi32 "\n", (int32_t) std::chrono::duration_cast<microseconds> ( m->gpuFinished - m->start ).count() );
+            m_mode->finishRender( gpuId, m_calibrations[gpuId % m_calibrations.size()] );
+        }
 
         void trackStats( uint64_t frameId ) {
             using std::chrono::duration_cast;
@@ -240,6 +266,12 @@ namespace pacer {
     private:
 
         dxvk::mutex m_finishMutex;
+        dxvk::mutex m_analysisMutex;
+
+        // calibration used for each finished frame, indexed by gpuId
+        std::array<CalibratedDeviceTimestamps::Calibration, 8> m_calibrations = { };
+        uint64_t m_lastAnalyzedId = { 0 };
+        static constexpr uint64_t MAX_ANALYSIS_BACKLOG = 2;
 
         std::atomic<LatencyStats*> m_gpuBufferStats = { nullptr };
         std::atomic<LatencyStats*> m_presentationStats = { nullptr };

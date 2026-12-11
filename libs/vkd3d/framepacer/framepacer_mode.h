@@ -2,6 +2,7 @@
 
 #include "latency_markers.h"
 #include "frame_sync.h"
+#include "calibrated_device_timestamps.h"
 
 extern "C" {
 #include <vkd3d_platform.h>
@@ -40,7 +41,8 @@ namespace pacer {
         virtual void startFrame( uint64_t frameId, time_point lastFrameStart ) { }
         virtual void endFrame( uint64_t frameId ) { }
 
-        virtual void finishRender( uint64_t frameId ) { }
+        // calibration: the GPU/host clock calibration taken when frameId finished
+        virtual void finishRender( uint64_t frameId, const CalibratedDeviceTimestamps::Calibration& calibration ) { }
 
         virtual void notifyQueueSubmit( uint64_t frameId, time_point t ) { }
         virtual void notifyGpuReady( uint64_t frameId, time_point t ) { }

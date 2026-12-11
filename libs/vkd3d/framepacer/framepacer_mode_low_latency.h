@@ -120,7 +120,7 @@ namespace pacer {
 //          { m_gpuProgress.notifyQueueSubmit( frameId, t ); }
 
 
-        void finishRender( uint64_t frameId ) override {
+        void finishRender( uint64_t frameId, const CalibratedDeviceTimestamps::Calibration& calibration ) override {
 
             using std::chrono::duration_cast;
 
@@ -155,8 +155,6 @@ namespace pacer {
 
             uint32_t size = submitIters.size();
             _INFO( "num submit-iters: %" PRIu32 " \n", size );
-
-            CalibratedDeviceTimestamps::Calibration calibration = m_device->m_calibratedDeviceTimestamps.getCalibration();
 
             int counter = 0;
             std::vector< Submit >& submits = m_tempSubmits;

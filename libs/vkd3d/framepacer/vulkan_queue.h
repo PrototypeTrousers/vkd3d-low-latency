@@ -30,6 +30,12 @@ namespace pacer {
         const Properties m_properties;
         static constexpr uint16_t NUM_SUBMITS = 2048;
 
+        // Number of in-flight timestamp slots per queue (and per top/bottom kind).
+        // Games issuing ~100 submits per frame with 3 frames in flight exceeded the
+        // previous 256 slots, which made the submit thread spin in the allocator.
+        // All slots live in a single VkQueryPool per kind, so raising this is cheap.
+        static constexpr uint32_t NUM_QUERY_SLOTS = 1024;
+
         VulkanQueue( Device* device, const Properties& properties )
             : m_properties( properties ), m_device( device ) {
             initVulkanObjects();
@@ -79,10 +85,9 @@ namespace pacer {
 
         pacer_query_pool* allocQueryPoolTopOfPipe() {
 
-            pacer_query_pool* res = m_queryPoolsTopOfPipe.alloc();
-            m_device->m_vkProcs.vkResetQueryPool( m_device->m_properties.vk_device,
-                res->pool, 0, 1);
-            return res;
+            // The query slot was already host-reset when it was freed (or at init),
+            // which keeps vkResetQueryPool off the submission critical path.
+            return m_queryPoolsTopOfPipe.alloc();
 
         }
 
@@ -102,6 +107,10 @@ namespace pacer {
 
             if (queryPool == nullptr)
                 return;
+            // reset here, on the fence worker after the result has been read,
+            // instead of at allocation time on the submit thread
+            m_device->m_vkProcs.vkResetQueryPool( m_device->m_properties.vk_device,
+                queryPool->pool, queryPool->query, 1);
             m_queryPoolsTopOfPipe.free( queryPool );
 
         }
@@ -121,7 +130,7 @@ namespace pacer {
             assert( queryPool );
             VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
             VkResult res = m_device->m_vkProcs.vkGetQueryPoolResults(
-                m_device->m_properties.vk_device, queryPool->pool, 0, 1, sizeof(uint64_t),
+                m_device->m_properties.vk_device, queryPool->pool, queryPool->query, 1, sizeof(uint64_t),
                 timestamp, sizeof(uint64_t), flags
             );
 
@@ -139,34 +148,21 @@ namespace pacer {
             pacer_device_vk_procs* vk_procs = &m_device->m_vkProcs;
             VkDevice& device = m_device->m_properties.vk_device;
 
+            // one query pool per kind, one query slot per ring buffer entry
+
             VkQueryPoolCreateInfo queryPoolInfo = {};
             queryPoolInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
             queryPoolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            queryPoolInfo.queryCount = 1;
+            queryPoolInfo.queryCount = NUM_QUERY_SLOTS;
 
-            // query pools for submit-start
-
-            pacer_query_pool* queryPools = m_queryPoolsTopOfPipe.getDataUnsafe();
-            for (int i=0; i<256; ++i) {
-                VkResult res = vk_procs->vkCreateQueryPool(device, &queryPoolInfo, nullptr, &queryPools[i].pool);
-
-                if (res != VK_SUCCESS) {
-                    ERR("FramePacer: Failed to create submit query pool \n");
-                    exit(-1);
-                }
+            if (vk_procs->vkCreateQueryPool(device, &queryPoolInfo, nullptr, &m_vkQueryPoolTopOfPipe) != VK_SUCCESS
+             || vk_procs->vkCreateQueryPool(device, &queryPoolInfo, nullptr, &m_vkQueryPoolBottomOfPipe) != VK_SUCCESS) {
+                ERR("FramePacer: Failed to create submit query pool \n");
+                exit(-1);
             }
 
-            // query pools for submit-end
-
-            queryPools = m_queryPoolsBottomOfPipe.getDataUnsafe();
-            for (int i=0; i<256; ++i) {
-                VkResult res = vk_procs->vkCreateQueryPool(device, &queryPoolInfo, nullptr, &queryPools[i].pool);
-
-                if (res != VK_SUCCESS) {
-                    ERR("FramePacer: Failed to create submit query pool \n");
-                    exit(-1);
-                }
-            }
+            // top-of-pipe slots are host-reset on free; start out with all of them reset
+            vk_procs->vkResetQueryPool(device, m_vkQueryPoolTopOfPipe, 0, NUM_QUERY_SLOTS);
 
             // command pool
 
@@ -191,25 +187,24 @@ namespace pacer {
 
             // command buffers for submit-start
 
-            queryPools = m_queryPoolsTopOfPipe.getDataUnsafe();
+            pacer_query_pool* queryPools = m_queryPoolsTopOfPipe.getDataUnsafe();
 
-            for (int i=0; i<256; ++i) {
+            for (uint32_t i=0; i<NUM_QUERY_SLOTS; ++i) {
+                queryPools[i].pool = m_vkQueryPoolTopOfPipe;
+                queryPools[i].query = i;
+
                 VkResult res = vk_procs->vkAllocateCommandBuffers(
                     device, &allocInfo, &queryPools[i].buffer);
 
                 if (res != VK_SUCCESS) {
-                    ERR("FramePacer: Failed to create submit query pool \n");
+                    ERR("FramePacer: Failed to allocate submit command buffer \n");
                     exit(-1);
                 }
 
                 vk_procs->vkBeginCommandBuffer(queryPools[i].buffer, &beginInfo);
-                // we couldn't bake the reset in like that for the beginning timestamp
-                // because we would get validation error messages that we tried to access a pool
-                // that wasn't reset. wondering though why this is working for the other one
-//                vk_procs->vkCmdResetQueryPool(queryPools[i].buffer, queryPools[i].pool, 0, 1);
                 vk_procs->vkCmdWriteTimestamp2(queryPools[i].buffer,
                 VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-                queryPools[i].pool, 0);
+                queryPools[i].pool, queryPools[i].query);
                 vk_procs->vkEndCommandBuffer(queryPools[i].buffer);
             }
 
@@ -217,20 +212,23 @@ namespace pacer {
 
             queryPools = m_queryPoolsBottomOfPipe.getDataUnsafe();
 
-            for (int i=0; i<256; ++i) {
+            for (uint32_t i=0; i<NUM_QUERY_SLOTS; ++i) {
+                queryPools[i].pool = m_vkQueryPoolBottomOfPipe;
+                queryPools[i].query = i;
+
                 VkResult res = vk_procs->vkAllocateCommandBuffers(
                     device, &allocInfo, &queryPools[i].buffer);
 
                 if (res != VK_SUCCESS) {
-                    ERR("FramePacer: Failed to create submit query pool \n");
+                    ERR("FramePacer: Failed to allocate submit command buffer \n");
                     exit(-1);
                 }
 
                 vk_procs->vkBeginCommandBuffer(queryPools[i].buffer, &beginInfo);
-                vk_procs->vkCmdResetQueryPool(queryPools[i].buffer, queryPools[i].pool, 0, 1);
+                vk_procs->vkCmdResetQueryPool(queryPools[i].buffer, queryPools[i].pool, queryPools[i].query, 1);
                 vk_procs->vkCmdWriteTimestamp2(queryPools[i].buffer,
                 VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
-                queryPools[i].pool, 0);
+                queryPools[i].pool, queryPools[i].query);
                 vk_procs->vkEndCommandBuffer(queryPools[i].buffer);
             }
         }
@@ -241,26 +239,18 @@ namespace pacer {
             VkDevice& device = m_device->m_properties.vk_device;
 
             pacer_query_pool* queryPools = m_queryPoolsTopOfPipe.getDataUnsafe();
-            for (int i=0; i<256; ++i) {
+            for (uint32_t i=0; i<NUM_QUERY_SLOTS; ++i) {
                 vk_procs->vkFreeCommandBuffers(device, m_commandPool, 1, &queryPools[i].buffer);
             }
 
             queryPools = m_queryPoolsBottomOfPipe.getDataUnsafe();
-            for (int i=0; i<256; ++i) {
+            for (uint32_t i=0; i<NUM_QUERY_SLOTS; ++i) {
                 vk_procs->vkFreeCommandBuffers(device, m_commandPool, 1, &queryPools[i].buffer);
             }
 
             vk_procs->vkDestroyCommandPool(device, m_commandPool, nullptr);
-
-            queryPools = m_queryPoolsTopOfPipe.getDataUnsafe();
-            for (int i=0; i<256; ++i) {
-                vk_procs->vkDestroyQueryPool(device, queryPools[i].pool, nullptr );
-            }
-
-            queryPools = m_queryPoolsBottomOfPipe.getDataUnsafe();
-            for (int i=0; i<256; ++i) {
-                vk_procs->vkDestroyQueryPool(device, queryPools[i].pool, nullptr );
-            }
+            vk_procs->vkDestroyQueryPool(device, m_vkQueryPoolTopOfPipe, nullptr);
+            vk_procs->vkDestroyQueryPool(device, m_vkQueryPoolBottomOfPipe, nullptr);
 
         }
 
@@ -275,12 +265,14 @@ namespace pacer {
         std::atomic<uint64_t> m_submitCounter = { 1 };
 
         VkCommandPool m_commandPool = { VK_NULL_HANDLE };
+        VkQueryPool m_vkQueryPoolTopOfPipe = { VK_NULL_HANDLE };
+        VkQueryPool m_vkQueryPoolBottomOfPipe = { VK_NULL_HANDLE };
 
         // holding the elements in a lockfree ringbuffer has the advantage
         // that we can check if we truely cycle through the pools in order
 
-        sync::RingbufferAllocator<pacer_query_pool, 256> m_queryPoolsTopOfPipe;
-        sync::RingbufferAllocator<pacer_query_pool, 256> m_queryPoolsBottomOfPipe;
+        sync::RingbufferAllocator<pacer_query_pool, NUM_QUERY_SLOTS> m_queryPoolsTopOfPipe;
+        sync::RingbufferAllocator<pacer_query_pool, NUM_QUERY_SLOTS> m_queryPoolsBottomOfPipe;
 
     };
 }

@@ -40,6 +40,7 @@ struct pacer_device_properties {
 struct pacer_query_pool {
     VkQueryPool     pool;
     VkCommandBuffer buffer;
+    uint32_t        query;
 };
 
 typedef struct pacer_device_opaque* pacer_device_handle;

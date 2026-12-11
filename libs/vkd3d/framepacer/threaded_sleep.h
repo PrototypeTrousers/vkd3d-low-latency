@@ -15,12 +15,20 @@ namespace pacer {
 
         using TimePoint = dxvk::Sleep::TimePoint;
 
-        ThreadedSleep()
-        : m_thread([this] { threadFunc(); })
-        { }
+        // Threaded sleeping is currently disabled; don't spawn an idle
+        // helper thread for every low-latency pacer in that case.
+        static constexpr bool s_threadedSleep = false;
+
+        ThreadedSleep() {
+            if constexpr (s_threadedSleep)
+                m_thread = dxvk::thread([this] { threadFunc(); });
+        }
 
 
         ~ThreadedSleep() {
+
+            if (!m_thread.joinable())
+                return;
 
             m_stopped.store(true);
             m_start.signal_one();
@@ -31,8 +39,7 @@ namespace pacer {
 
         void sleepUntil( const TimePoint& t ) {
 
-            constexpr bool threadedSleep = false;
-            if constexpr (!threadedSleep) {
+            if constexpr (!s_threadedSleep) {
                 dxvk::Sleep::sleepUntil(dxvk::high_resolution_clock::now(), t);
                 return;
             }

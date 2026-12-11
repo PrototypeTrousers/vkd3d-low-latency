@@ -61,26 +61,56 @@ namespace pacer {
     if (!m_enabled)
       return Calibration {};
 
-    Calibration nextCalibration;
-
-    // we are only interested in the device "now" timestamp via Vulkan
+    // We are only interested in the device "now" timestamp via Vulkan
     // since getting the host timestamp directly proved to be more reliable
-    // possibly because of how the GPU driver interacts with Wine
+    // possibly because of how the GPU driver interacts with Wine.
+    //
+    // Bracket the device query with two host samples and use the midpoint.
+    // Taking the host sample only after the call returned biased every
+    // GPU->host conversion by the full call duration (which goes through
+    // the winevulkan thunk and an ioctl and varies frame to frame).
+    // If the bracket is unusually wide (preempted), retry a couple of times
+    // and keep the tightest one.
     VkCalibratedTimestampInfoKHR calibratedTimestampInfo;
     calibratedTimestampInfo.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR;
     calibratedTimestampInfo.pNext = nullptr;
     calibratedTimestampInfo.timeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
 
-    VkResult res = m_device->m_vkProcs.vkGetCalibratedTimestampsKHR(
-      m_device->m_properties.vk_device, 1,
-      &calibratedTimestampInfo,
-      &nextCalibration.deviceTimestamp,
-      &nextCalibration.maxDeviation
-    );
+    constexpr int maxAttempts = 3;
+    constexpr auto goodEnoughWindow = std::chrono::microseconds(30);
 
-    nextCalibration.hostTimestamp = high_resolution_clock::now();
+    Calibration nextCalibration;
+    high_resolution_clock::duration bestWindow = high_resolution_clock::duration::max();
+    bool haveCalibration = false;
 
-    if (unlikely(res != VK_SUCCESS)) {
+    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+      Calibration sample;
+
+      time_point t0 = high_resolution_clock::now();
+      VkResult res = m_device->m_vkProcs.vkGetCalibratedTimestampsKHR(
+        m_device->m_properties.vk_device, 1,
+        &calibratedTimestampInfo,
+        &sample.deviceTimestamp,
+        &sample.maxDeviation
+      );
+      time_point t1 = high_resolution_clock::now();
+
+      if (unlikely(res != VK_SUCCESS))
+        continue;
+
+      high_resolution_clock::duration window = t1 - t0;
+      if (window < bestWindow) {
+        bestWindow = window;
+        sample.hostTimestamp = t0 + window / 2;
+        nextCalibration = sample;
+        haveCalibration = true;
+      }
+
+      if (bestWindow <= goodEnoughWindow)
+        break;
+    }
+
+    if (unlikely(!haveCalibration)) {
       ERR( "Failed to calibrate timestamp \n" );
       return Calibration {};
     }

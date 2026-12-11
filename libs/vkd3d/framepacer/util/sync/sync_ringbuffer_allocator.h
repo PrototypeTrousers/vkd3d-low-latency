@@ -5,6 +5,7 @@
 #include <atomic>
 #include "../util_log.h"
 #include "../util_likely.h"
+#include "../thread.h"
 
 
 namespace pacer::sync {
@@ -76,18 +77,19 @@ namespace pacer::sync {
   private:
 
     void checkThrowError( high_resolution_clock::time_point& allocTime ) {
-      // adding this check here in case allocating would cause a freeze,
-      // which should never happen, but in case it would, this helps to
-      // quickly identify missing calling free() as the root cause
+      // All slots are in flight. This should be rare with a large enough ring;
+      // wait for the fence worker to free one instead of burning a core.
+      // Report once if it takes suspiciously long (likely a missing free()),
+      // but never hang forever.
       if (allocTime == high_resolution_clock::time_point{} ) {
         allocTime = high_resolution_clock::now();
       }
       auto t2 = high_resolution_clock::now();
       if (std::chrono::duration_cast<std::chrono::milliseconds>(
-        t2 - allocTime).count() > 1000) {
-          ERR("RingbufferAllocator could not allocate (%" PRIu64 ") \n", (uintptr_t) this);
-          while (true) {}
+        t2 - allocTime).count() > 1000 && !m_reportedStall.exchange(true)) {
+          ERR("RingbufferAllocator could not allocate for over 1s (%" PRIu64 "), possibly a missing free() \n", (uintptr_t) this);
       }
+      dxvk::this_thread::yield();
     }
 
     struct Indices {
@@ -97,6 +99,7 @@ namespace pacer::sync {
     };
 
     std::atomic<Indices> m_indices;
+    std::atomic<bool> m_reportedStall = { false };
     T m_data[size];
   };
 
